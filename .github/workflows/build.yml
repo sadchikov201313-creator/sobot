@@ -1,0 +1,652 @@
+name: Build APK
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Create project files
+        run: |
+          mkdir -p "app"
+          cat > "app/build.gradle.kts" <<'SOBOT_END_0'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+          android {
+              namespace = "com.team.sobot"
+              compileSdk = 34
+              defaultConfig {
+                  applicationId = "com.team.sobot"
+                  minSdk = 29
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "0.1"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          dependencies {
+              implementation("androidx.core:core-ktx:1.13.1")
+              implementation("androidx.appcompat:appcompat:1.7.0")
+              implementation("com.google.android.material:material:1.12.0")
+          }
+          SOBOT_END_0
+          mkdir -p "app/src/main"
+          cat > "app/src/main/AndroidManifest.xml" <<'SOBOT_END_1'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+              <application
+                  android:label="@string/app_name"
+                  android:theme="@style/AppTheme">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+                  <service
+                      android:name=".CaptureService"
+                      android:exported="false"
+                      android:foregroundServiceType="mediaProjection" />
+                  <service
+                      android:name=".BotService"
+                      android:exported="false"
+                      android:label="@string/app_name"
+                      android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+                      <intent-filter>
+                          <action android:name="android.accessibilityservice.AccessibilityService" />
+                      </intent-filter>
+                      <meta-data
+                          android:name="android.accessibilityservice"
+                          android:resource="@xml/accessibility_config" />
+                  </service>
+              </application>
+          </manifest>
+          SOBOT_END_1
+          mkdir -p "app/src/main/java/com/team/sobot"
+          cat > "app/src/main/java/com/team/sobot/BotService.kt" <<'SOBOT_END_2'
+          package com.team.sobot
+
+          import android.accessibilityservice.AccessibilityService
+          import android.accessibilityservice.GestureDescription
+          import android.graphics.Path
+          import android.os.Handler
+          import android.os.Looper
+          import android.os.SystemClock
+          import android.view.accessibility.AccessibilityEvent
+          import kotlin.random.Random
+
+          class BotService : AccessibilityService() {
+
+              companion object {
+                  @Volatile var instance: BotService? = null
+                  @Volatile var running = false
+                  var difficulty = Difficulty.MEDIUM
+                  var profile = Profile.SAND_B
+                  var lookScale = 1.0f   // калибровка поворота камеры при ходьбе
+                  var timeScale = 1.0f   // калибровка длительности шагов
+                  var aimGain = 0.6f     // скорость наведения на врага
+
+                  // Раскладка HUD (доли экрана) — со скриншота пользователя
+                  const val JOY_X = 0.114f; const val JOY_Y = 0.788f; const val JOY_R = 0.107f
+                  const val LOOK_X = 0.55f; const val LOOK_Y = 0.40f
+                  const val FIRE_X = 0.849f; const val FIRE_Y = 0.664f
+                  const val TICK_MS = 120L
+              }
+
+              private val handler = Handler(Looper.getMainLooper())
+              private var stepIndex = 0
+              private var nextStepAt = 0L
+              private var firstSeen = 0L
+              private var lastFire = 0L
+
+              override fun onServiceConnected() { instance = this }
+              override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
+              override fun onInterrupt() { stop() }
+              override fun onUnbind(intent: android.content.Intent?): Boolean {
+                  stop(); instance = null; return super.onUnbind(intent)
+              }
+
+              fun start() {
+                  if (running) return
+                  running = true; stepIndex = 0; nextStepAt = 0; firstSeen = 0
+                  Stats.seen = 0; Stats.shots = 0
+                  handler.post(loop)
+              }
+
+              fun stop() { running = false; handler.removeCallbacksAndMessages(null) }
+
+              private val loop = object : Runnable {
+                  override fun run() {
+                      if (!running) return
+                      val now = SystemClock.uptimeMillis()
+                      val visible = Vision.found && now - Vision.ts < 400
+                      if (visible) {
+                          if (firstSeen == 0L) { firstSeen = now; Stats.seen++ }
+                          nextStepAt = now + 500                       // пауза маршрута
+                          if (now - firstSeen >= difficulty.reactionMs) engage(now)
+                      } else {
+                          firstSeen = 0
+                          if (now >= nextStepAt) {
+                              val route = profile.route
+                              val s = if (stepIndex < route.size) route[stepIndex]
+                                      else HOLD_STEPS[(stepIndex - route.size) % HOLD_STEPS.size]
+                              stepIndex++
+                              val ms = (s.ms * timeScale).toLong().coerceAtLeast(50)
+                              walk(s, ms)
+                              nextStepAt = now + ms + difficulty.reactionMs
+                          }
+                      }
+                      handler.postDelayed(this, TICK_MS)
+                  }
+              }
+
+              private fun engage(now: Long) {
+                  val m = resources.displayMetrics
+                  val w = m.widthPixels.toFloat(); val h = m.heightPixels.toFloat()
+                  // Про и Элита целятся в голову, остальные — в корпус
+                  val aimY = if (difficulty.ordinal >= Difficulty.PRO.ordinal) Vision.topY - 0.04f else Vision.cy
+                  val errX = (Vision.cx - 0.5f) * w
+                  val errY = (aimY - 0.5f) * h
+                  val tolX = 0.04f * w; val tolY = 0.08f * h
+                  if (Math.abs(errX) <= tolX && Math.abs(errY) <= tolY) {
+                      if (now - lastFire >= difficulty.fireIntervalMs) {
+                          lastFire = now; Stats.shots++
+                          val p = Path().apply { moveTo(FIRE_X * w, FIRE_Y * h); lineTo(FIRE_X * w + 1, FIRE_Y * h) }
+                          send(GestureDescription.Builder()
+                              .addStroke(GestureDescription.StrokeDescription(p, 0, 40)).build())
+                      }
+                  } else {
+                      val spread = Random.nextInt(-difficulty.aimSpreadPx, difficulty.aimSpreadPx + 1)
+                      val lx = LOOK_X * w; val ly = LOOK_Y * h
+                      val ex = (lx + errX * aimGain).coerceIn(5f, w - 5f)
+                      val ey = (ly + errY * aimGain + spread).coerceIn(5f, h - 5f)
+                      val p = Path().apply { moveTo(lx, ly); lineTo(ex, ey) }
+                      send(GestureDescription.Builder()
+                          .addStroke(GestureDescription.StrokeDescription(p, 0, 90)).build())
+                  }
+              }
+
+              private fun walk(s: Step, ms: Long) {
+                  val m = resources.displayMetrics
+                  val w = m.widthPixels.toFloat(); val h = m.heightPixels.toFloat()
+                  val builder = GestureDescription.Builder()
+                  var any = false
+                  if (s.moveX != 0f || s.moveY != 0f) {
+                      val jx = JOY_X * w; val jy = JOY_Y * h; val r = JOY_R * h
+                      val joy = Path().apply { moveTo(jx, jy); lineTo(jx + s.moveX * r, jy + s.moveY * r) }
+                      builder.addStroke(GestureDescription.StrokeDescription(joy, 0, ms)); any = true
+                  }
+                  if (s.lookDx != 0f) {
+                      val lx = LOOK_X * w; val ly = LOOK_Y * h
+                      val ex = (lx + s.lookDx * lookScale * w).coerceIn(5f, w - 5f)
+                      val look = Path().apply { moveTo(lx, ly); lineTo(ex, ly) }
+                      builder.addStroke(GestureDescription.StrokeDescription(look, 0, ms)); any = true
+                  }
+                  if (any) send(builder.build())
+              }
+
+              private fun send(g: GestureDescription) {
+                  try { dispatchGesture(g, null, null) } catch (_: Exception) {}
+              }
+          }
+          SOBOT_END_2
+          mkdir -p "app/src/main/java/com/team/sobot"
+          cat > "app/src/main/java/com/team/sobot/CaptureService.kt" <<'SOBOT_END_3'
+          package com.team.sobot
+
+          import android.app.*
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.ServiceInfo
+          import android.graphics.PixelFormat
+          import android.hardware.display.DisplayManager
+          import android.hardware.display.VirtualDisplay
+          import android.media.ImageReader
+          import android.media.projection.MediaProjection
+          import android.media.projection.MediaProjectionManager
+          import android.os.*
+
+          class CaptureService : Service() {
+              companion object {
+                  const val EXTRA_CODE = "code"
+                  const val EXTRA_DATA = "data"
+                  @Volatile var active = false
+              }
+
+              private var projection: MediaProjection? = null
+              private var display: VirtualDisplay? = null
+              private var reader: ImageReader? = null
+              private var thread: HandlerThread? = null
+              private var lastProc = 0L
+
+              override fun onBind(i: Intent?): IBinder? = null
+
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                  nm.createNotificationChannel(NotificationChannel("cap", "Захват экрана", NotificationManager.IMPORTANCE_LOW))
+                  val n = Notification.Builder(this, "cap")
+                      .setContentTitle("SO Trainer Bot").setContentText("Захват экрана включён")
+                      .setSmallIcon(android.R.drawable.ic_menu_camera).build()
+                  startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+
+                  val code = intent?.getIntExtra(EXTRA_CODE, 0) ?: 0
+                  @Suppress("DEPRECATION")
+                  val data: Intent? = if (Build.VERSION.SDK_INT >= 33) {
+                      intent?.getParcelableExtra(EXTRA_DATA, Intent::class.java)
+                  } else {
+                      intent?.getParcelableExtra<Intent>(EXTRA_DATA)
+                  }
+                  if (data == null) { stopSelf(); return START_NOT_STICKY }
+
+                  release()
+                  val mgr = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                  val th = HandlerThread("cap").also { it.start() }
+                  thread = th
+                  val handler = Handler(th.looper)
+                  val proj = mgr.getMediaProjection(code, data)
+                  projection = proj
+                  proj.registerCallback(object : MediaProjection.Callback() {
+                      override fun onStop() { stopSelf() }
+                  }, handler)
+
+                  val m = resources.displayMetrics
+                  // Игра идёт в альбомной ориентации — всегда берём «ширина > высота»
+                  val capW = maxOf(m.widthPixels, m.heightPixels) / 4
+                  val capH = minOf(m.widthPixels, m.heightPixels) / 4
+                  val rd = ImageReader.newInstance(capW, capH, PixelFormat.RGBA_8888, 2)
+                  reader = rd
+                  rd.setOnImageAvailableListener({ r ->
+                      val img = r.acquireLatestImage() ?: return@setOnImageAvailableListener
+                      try {
+                          val now = SystemClock.uptimeMillis()
+                          if (now - lastProc >= 90) { lastProc = now; Vision.process(img) }
+                      } finally { img.close() }
+                  }, handler)
+                  display = proj.createVirtualDisplay("cap", capW, capH, m.densityDpi,
+                      DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, rd.surface, null, handler)
+                  active = true
+                  return START_NOT_STICKY
+              }
+
+              private fun release() {
+                  active = false; Vision.found = false
+                  display?.release(); display = null
+                  reader?.close(); reader = null
+                  projection?.stop(); projection = null
+                  thread?.quitSafely(); thread = null
+              }
+
+              override fun onDestroy() { release(); super.onDestroy() }
+          }
+          SOBOT_END_3
+          mkdir -p "app/src/main/java/com/team/sobot"
+          cat > "app/src/main/java/com/team/sobot/Config.kt" <<'SOBOT_END_4'
+          package com.team.sobot
+
+          enum class Difficulty(val title: String, val reactionMs: Long, val aimSpreadPx: Int, val fireIntervalMs: Long) {
+              NOVICE("Новичок", 700, 90, 600),
+              MEDIUM("Средний", 400, 45, 350),
+              PRO("Про", 220, 18, 180),
+              ELITE("Элита", 120, 6, 110)
+          }
+
+          /** moveX/moveY: джойстик (-1..1), lookDx: поворот камеры в долях ширины экрана, ms: длительность. */
+          data class Step(val moveX: Float, val moveY: Float, val lookDx: Float, val ms: Long)
+
+          /**
+           * Профили позиций. Бот играет за Оборону: спавн у «Точки СТ».
+           * Маршруты — ПРИБЛИЗИТЕЛЬНЫЕ, их нужно подогнать ползунками в приложении
+           * или правкой чисел ниже (ms = время шага, lookDx = поворот).
+           */
+          enum class Profile(val title: String, val route: List<Step>) {
+              SAND_B("Sandstone — плент B", listOf(
+                  Step(0f, 0f, -0.30f, 500),      // развернуться к спуску на B
+                  Step(0f, -1f, 0f, 1800),        // вперёд по Спуску В
+                  Step(-0.5f, -1f, -0.06f, 1400), // к Переходу
+                  Step(0f, -1f, 0.10f, 1200)      // выход на точку B
+              )),
+              SAND_TEMKA("Sandstone — темка (уточнить)", listOf(
+                  Step(0f, 0f, -0.25f, 500),
+                  Step(0f, -1f, 0f, 2000),
+                  Step(-1f, 0f, 0.08f, 1300),
+                  Step(0f, -1f, -0.08f, 1200)
+              )),
+              DUNE_A("Dune — плент A", listOf(
+                  Step(0f, 0f, 0.25f, 500),       // развернуться к Дворцу
+                  Step(0.4f, -1f, 0f, 1600),      // по Дворцу вправо
+                  Step(1f, 0f, -0.08f, 1400),
+                  Step(0f, -1f, 0.06f, 1200)      // выход на A
+              )),
+              DUNE_MID("Dune — мид", listOf(
+                  Step(0f, 0f, -0.10f, 400),
+                  Step(0f, -1f, 0f, 1800),        // Арабеска
+                  Step(-0.4f, -1f, -0.05f, 1500), // Водосток -> Мид
+                  Step(0f, -1f, 0.05f, 800)
+              ))
+          }
+
+          /** Удержание позиции: медленно «проверяет углы», пока бот на месте. */
+          val HOLD_STEPS = listOf(
+              Step(0f, 0f, 0.06f, 900),
+              Step(0f, 0f, -0.12f, 1400),
+              Step(0f, 0f, 0.06f, 900)
+          )
+          SOBOT_END_4
+          mkdir -p "app/src/main/java/com/team/sobot"
+          cat > "app/src/main/java/com/team/sobot/MainActivity.kt" <<'SOBOT_END_5'
+          package com.team.sobot
+
+          import android.app.Activity
+          import android.content.Intent
+          import android.graphics.Color
+          import android.media.projection.MediaProjectionManager
+          import android.os.Bundle
+          import android.os.Handler
+          import android.os.Looper
+          import android.provider.Settings
+          import android.view.Gravity
+          import android.widget.*
+          import androidx.activity.result.contract.ActivityResultContracts
+          import androidx.appcompat.app.AppCompatActivity
+
+          class MainActivity : AppCompatActivity() {
+              private lateinit var status: TextView
+              private lateinit var stats: TextView
+              private val ui = Handler(Looper.getMainLooper())
+
+              private val capture = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { r ->
+                  val data = r.data
+                  if (r.resultCode == Activity.RESULT_OK && data != null) {
+                      val i = Intent(this, CaptureService::class.java)
+                          .putExtra(CaptureService.EXTRA_CODE, r.resultCode)
+                          .putExtra(CaptureService.EXTRA_DATA, data)
+                      startForegroundService(i)
+                  } else {
+                      toast("Захват экрана не разрешён")
+                  }
+              }
+
+              private val tick = object : Runnable {
+                  override fun run() { refresh(); ui.postDelayed(this, 500) }
+              }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  val pad = (20 * resources.displayMetrics.density).toInt()
+                  val scroll = ScrollView(this).apply { setBackgroundColor(Color.parseColor("#12141A")) }
+                  val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(pad, pad, pad, pad) }
+                  scroll.addView(root)
+
+                  fun label(t: String) = TextView(this).apply {
+                      text = t; setTextColor(Color.parseColor("#9AA3B2")); textSize = 13f; setPadding(0, pad / 2, 0, 4)
+                  }
+
+                  root.addView(TextView(this).apply { text = "SO TRAINER BOT"; setTextColor(Color.WHITE); textSize = 24f; gravity = Gravity.CENTER })
+                  status = TextView(this).apply { setTextColor(Color.parseColor("#FF8A3D")); gravity = Gravity.CENTER; setPadding(0, pad / 2, 0, 4) }
+                  root.addView(status)
+                  stats = TextView(this).apply { setTextColor(Color.parseColor("#9AA3B2")); gravity = Gravity.CENTER; textSize = 12f }
+                  root.addView(stats)
+                  if (android.os.Build.VERSION.SDK_INT >= 33)
+                      requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 1)
+
+                  // --- выбор режима ---
+                  root.addView(label("Сложность"))
+                  val diff = Spinner(this)
+                  diff.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, Difficulty.values().map { it.title })
+                  diff.setSelection(Difficulty.values().indexOf(BotService.difficulty))
+                  diff.onItemSelectedListener = sel { BotService.difficulty = Difficulty.values()[it] }
+                  root.addView(diff)
+
+                  root.addView(label("Карта и позиция"))
+                  val prof = Spinner(this)
+                  prof.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, Profile.values().map { it.title })
+                  prof.setSelection(Profile.values().indexOf(BotService.profile))
+                  prof.onItemSelectedListener = sel { BotService.profile = Profile.values()[it] }
+                  root.addView(prof)
+
+                  // --- калибровка ---
+                  root.addView(label("Калибровка: поворот камеры при ходьбе (сенса 1.80)"))
+                  root.addView(SeekBar(this).apply {
+                      min = 30; max = 250; progress = 100
+                      setOnSeekBarChangeListener(seek { BotService.lookScale = it / 100f })
+                  })
+                  root.addView(label("Калибровка: длительность шагов (длиннее = дальше проходит)"))
+                  root.addView(SeekBar(this).apply {
+                      min = 40; max = 250; progress = 100
+                      setOnSeekBarChangeListener(seek { BotService.timeScale = it / 100f })
+                  })
+                  root.addView(label("Калибровка: скорость наведения на врага"))
+                  root.addView(SeekBar(this).apply {
+                      min = 20; max = 150; progress = 100
+                      setOnSeekBarChangeListener(seek { BotService.aimGain = it / 100f * 0.6f })
+                  })
+
+                  // --- кнопки запуска по порядку ---
+                  root.addView(Button(this).apply {
+                      text = "1. Включить сервис в настройках"
+                      setOnClickListener { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
+                  })
+                  root.addView(Button(this).apply {
+                      text = "2. Разрешить захват экрана (выберите «Весь экран»)"
+                      setOnClickListener {
+                          val mgr = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                          capture.launch(mgr.createScreenCaptureIntent())
+                      }
+                  })
+                  root.addView(Button(this).apply {
+                      text = "3. СТАРТ (потом сверните и откройте игру)"
+                      setOnClickListener {
+                          val s = BotService.instance
+                          if (s == null) toast("Сначала включите сервис (кнопка 1)") else { s.start(); refresh() }
+                      }
+                  })
+                  root.addView(Button(this).apply {
+                      text = "СТОП"
+                      setOnClickListener {
+                          BotService.instance?.stop()
+                          stopService(Intent(this@MainActivity, CaptureService::class.java))
+                          refresh()
+                      }
+                  })
+                  setContentView(scroll)
+              }
+
+              override fun onResume() { super.onResume(); ui.post(tick) }
+              override fun onPause() { super.onPause(); ui.removeCallbacks(tick) }
+
+              private fun refresh() {
+                  status.text = when {
+                      BotService.instance == null -> "Сервис выключен"
+                      BotService.running -> "Бот работает"
+                      else -> "Готов к запуску"
+                  }
+                  val vision = when {
+                      !CaptureService.active -> "выключено"
+                      Vision.found -> "враг виден"
+                      else -> "включено"
+                  }
+                  stats.text = "Зрение: $vision  |  замечено: ${Stats.seen}  выстрелов: ${Stats.shots}"
+              }
+
+              private fun toast(t: String) = Toast.makeText(this, t, Toast.LENGTH_SHORT).show()
+
+              private fun sel(f: (Int) -> Unit) = object : AdapterView.OnItemSelectedListener {
+                  override fun onItemSelected(p: AdapterView<*>?, v: android.view.View?, pos: Int, id: Long) { f(pos) }
+                  override fun onNothingSelected(p: AdapterView<*>?) {}
+              }
+
+              private fun seek(f: (Int) -> Unit) = object : SeekBar.OnSeekBarChangeListener {
+                  override fun onProgressChanged(s: SeekBar?, p: Int, fromUser: Boolean) { f(p) }
+                  override fun onStartTrackingTouch(s: SeekBar?) {}
+                  override fun onStopTrackingTouch(s: SeekBar?) {}
+              }
+          }
+          SOBOT_END_5
+          mkdir -p "app/src/main/java/com/team/sobot"
+          cat > "app/src/main/java/com/team/sobot/Vision.kt" <<'SOBOT_END_6'
+          package com.team.sobot
+
+          import android.media.Image
+          import android.os.SystemClock
+
+          object Stats {
+              @Volatile var seen = 0
+              @Volatile var shots = 0
+          }
+
+          /** Результат последнего кадра. Координаты в долях экрана (0..1). */
+          object Vision {
+              @Volatile var found = false
+              @Volatile var cx = 0.5f      // центр куртки врага
+              @Volatile var cy = 0.5f
+              @Volatile var topY = 0.5f    // верх куртки (голова чуть выше)
+              @Volatile var ts = 0L
+
+              // Цвет оранжевой куртки (подобран по скриншотам: стены и ящики имеют оттенок 17-23, куртка 5-15)
+              var HUE_MIN = 5f; var HUE_MAX = 15f
+              var SAT_MIN = 0.65f; var VAL_MIN = 0.35f
+              var MIN_BLOB = 100          // минимальный размер пятна (в пикселях кадра 1/4)
+
+              private var mask = BooleanArray(0)
+              private var seen = BooleanArray(0)
+              private var queue = IntArray(0)
+
+              private fun excluded(fx: Float, fy: Float): Boolean =
+                  (fx < 0.34f && fy < 0.47f) ||               // миникарта
+                  (fy < 0.11f && fx in 0.40f..0.60f) ||       // аватары и счёт
+                  (fy > 0.85f) ||                              // свои руки и нож
+                  (fx in 0.78f..0.88f && fy in 0.42f..0.58f)  // иконки справа
+
+              fun process(img: Image) {
+                  val plane = img.planes[0]
+                  val buf = plane.buffer
+                  val rs = plane.rowStride
+                  val w = img.width; val h = img.height
+                  val total = w * h
+                  if (mask.size != total) {
+                      mask = BooleanArray(total); seen = BooleanArray(total); queue = IntArray(total)
+                  } else {
+                      java.util.Arrays.fill(mask, false); java.util.Arrays.fill(seen, false)
+                  }
+
+                  // 1. маска пикселей нужного цвета
+                  var any = 0
+                  for (y in 0 until h) {
+                      val fy = y / h.toFloat()
+                      for (x in 0 until w) {
+                          if (excluded(x / w.toFloat(), fy)) continue
+                          val o = y * rs + x * 4
+                          val r = buf.get(o).toInt() and 0xFF
+                          val g = buf.get(o + 1).toInt() and 0xFF
+                          val b = buf.get(o + 2).toInt() and 0xFF
+                          val max = maxOf(r, maxOf(g, b))
+                          if (r != max || max == 0) continue
+                          val d = (max - minOf(r, minOf(g, b))).toFloat()
+                          if (d <= 0f) continue
+                          if (d / max < SAT_MIN || max / 255f < VAL_MIN) continue
+                          var hue = 60f * (((g - b) / d) % 6f)
+                          if (hue < 0f) hue += 360f
+                          if (hue >= HUE_MIN && hue <= HUE_MAX) { mask[y * w + x] = true; any++ }
+                      }
+                  }
+                  if (any < MIN_BLOB) { found = false; return }
+
+                  // 2. самое большое связное пятно (соседи в радиусе 2 пикселя склеиваются)
+                  var bestSize = 0; var bestSx = 0L; var bestSy = 0L; var bestTop = h
+                  for (i in 0 until total) {
+                      if (!mask[i] || seen[i]) continue
+                      var head = 0; var tail = 0
+                      queue[tail++] = i; seen[i] = true
+                      var size = 0; var sx = 0L; var sy = 0L; var top = h
+                      while (head < tail) {
+                          val p = queue[head++]
+                          val py = p / w; val px = p % w
+                          size++; sx += px; sy += py
+                          if (py < top) top = py
+                          for (dy in -2..2) {
+                              val yy = py + dy
+                              if (yy < 0 || yy >= h) continue
+                              for (dx in -2..2) {
+                                  val xx = px + dx
+                                  if (xx < 0 || xx >= w) continue
+                                  val q = yy * w + xx
+                                  if (mask[q] && !seen[q]) { seen[q] = true; queue[tail++] = q }
+                              }
+                          }
+                      }
+                      if (size > bestSize) { bestSize = size; bestSx = sx; bestSy = sy; bestTop = top }
+                  }
+                  if (bestSize < MIN_BLOB) { found = false; return }
+
+                  cx = (bestSx.toFloat() / bestSize) / w
+                  cy = (bestSy.toFloat() / bestSize) / h
+                  topY = bestTop / h.toFloat()
+                  ts = SystemClock.uptimeMillis()
+                  found = true
+              }
+          }
+          SOBOT_END_6
+          mkdir -p "app/src/main/res/values"
+          cat > "app/src/main/res/values/strings.xml" <<'SOBOT_END_7'
+          <resources>
+              <string name="app_name">SO Trainer Bot</string>
+              <string name="service_desc">Выполняет нажатия и свайпы для тренировочного бота</string>
+          </resources>
+          SOBOT_END_7
+          mkdir -p "app/src/main/res/values"
+          cat > "app/src/main/res/values/themes.xml" <<'SOBOT_END_8'
+          <resources>
+              <style name="AppTheme" parent="Theme.MaterialComponents.DayNight.NoActionBar" />
+          </resources>
+          SOBOT_END_8
+          mkdir -p "app/src/main/res/xml"
+          cat > "app/src/main/res/xml/accessibility_config.xml" <<'SOBOT_END_9'
+          <?xml version="1.0" encoding="utf-8"?>
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+              android:accessibilityEventTypes="typeWindowStateChanged"
+              android:accessibilityFeedbackType="feedbackGeneric"
+              android:canPerformGestures="true"
+              android:description="@string/service_desc"
+              android:notificationTimeout="100" />
+          SOBOT_END_9
+          cat > "build.gradle.kts" <<'SOBOT_END_10'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          SOBOT_END_10
+          cat > "gradle.properties" <<'SOBOT_END_11'
+          android.useAndroidX=true
+          SOBOT_END_11
+          cat > "settings.gradle.kts" <<'SOBOT_END_12'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "sobot"
+          include(":app")
+          SOBOT_END_12
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.7
+      - run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sobot-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
